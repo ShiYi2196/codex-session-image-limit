@@ -1,7 +1,7 @@
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { fitRequestImages, ImageLimitError } from './images.mjs';
 
-export const version = '1.2.1';
+export const version = '1.3.0';
 const modelPaths = new Set(['/v1/responses', '/v1/responses/compact', '/v1/chat/completions']);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const maxBodyBytes = 512 * 1024 * 1024;
@@ -30,7 +30,7 @@ function failure(status, code, message) {
   return Response.json({ error: { type: 'invalid_request_error', code, message } }, { status });
 }
 
-export function startTransport({ port = 3426, upstream } = {}) {
+export function startTransport({ port = 3426, upstream, options = {}, providerId } = {}) {
   if (typeof upstream !== 'string' || !upstream.trim()) {
     throw new Error('Set transport.upstream to your own provider origin before enabling the transport.');
   }
@@ -42,6 +42,8 @@ export function startTransport({ port = 3426, upstream } = {}) {
       !(target.protocol === 'https:' || (target.protocol === 'http:' && target.hostname === '127.0.0.1'))) {
     throw new Error('Image transport needs one HTTPS upstream origin.');
   }
+  const compress = options.enabled !== false && (options.scope !== 'selected' ||
+    (Array.isArray(options.providers) && options.providers.includes(providerId)));
   const counters = { requests: 0, fittedImages: 0, savedBytes: 0, rejected: 0, upstreamErrors: 0 };
   return Bun.serve({
     hostname: '127.0.0.1', port, idleTimeout: 255, maxRequestBodySize: maxBodyBytes,
@@ -61,7 +63,7 @@ export function startTransport({ port = 3426, upstream } = {}) {
       let body;
       if (request.method === 'POST') {
         body = new Uint8Array(await request.arrayBuffer());
-        if (modelPaths.has(incoming.pathname.replace(/\/$/, ''))) {
+        if (compress && modelPaths.has(incoming.pathname.replace(/\/$/, ''))) {
           let parsed;
           try {
             body = decodeBody(body, headers.get('content-encoding'));
@@ -71,7 +73,7 @@ export function startTransport({ port = 3426, upstream } = {}) {
             return failure(400, 'invalid_json', 'The image transport could not read this JSON request.');
           }
           try {
-            const result = await fitRequestImages(parsed, { signal: request.signal, useCache: true, strict: true });
+            const result = await fitRequestImages(parsed, { options, signal: request.signal, useCache: true, strict: true });
             if (result.changed) body = JSON.stringify(parsed);
             counters.requests++;
             counters.fittedImages += result.changed;

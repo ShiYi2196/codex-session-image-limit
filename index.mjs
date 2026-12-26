@@ -1,40 +1,26 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startTransport } from './transport.mjs';
+import { runRelays } from './relay-manager.mjs';
 
-// Magpie invokes every exported function in an OpenCode entry module.
+// CLI inspections also load plugins. Only the gateway's own host may bind
+// listeners or apply a change explicitly requested on the settings page.
 export default async function ImageLimitPlugin(_input, options = {}) {
-  if (options.transport?.enabled !== true) return {};
-  const { port = 3426 } = options.transport;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    console.error('codex-session-image-limit: transport.port must be an integer from 1 to 65535');
-    return {};
-  }
-  const configRoot = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  const ownerFile = path.join(configRoot, 'magpie', 'gateway.json');
-  let timer;
-  let portWarning = false;
+  const root = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  const file = path.join(root, 'codex-session-image-limit', 'routes.json');
+  if (!options.summaryRequest && !options.transport?.enabled && !fs.existsSync(file)) return {};
+  const ownerFile = path.join(root, 'magpie', 'gateway.json');
   const noticeOwner = () => {
     try {
       const owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
-      // A CLI inspection can also load plugins. The gateway's own host alone
-      // owns the listener, which closes when that host exits or reloads.
       if (owner.pid !== process.ppid) return;
-      startTransport(options.transport);
-      clearInterval(timer);
-    } catch (error) {
-      if (error.code === 'ENOENT' || error instanceof SyntaxError) return;
-      if (error.code === 'EADDRINUSE') {
-        if (!portWarning) console.error('codex-session-image-limit: transport port busy, retrying');
-        portWarning = true;
-        return;
-      }
-      clearInterval(timer);
-      console.error('codex-session-image-limit: transport unavailable, check transport.upstream and transport.port');
-    }
+    } catch { return; } // The gateway writes its PID shortly after startup.
+    clearInterval(timer);
+    runRelays(file, options).catch(() => {
+      console.error('codex-session-image-limit: could not apply the local relay settings');
+    });
   };
-  timer = setInterval(noticeOwner, 1000);
+  const timer = setInterval(noticeOwner, 500);
   timer.unref();
   noticeOwner();
   return {};

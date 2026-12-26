@@ -1,12 +1,26 @@
 {
   "name": "codex-session-image-limit",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "main": "./index.mjs",
   "description": "将 Codex 请求中的超大内嵌图片压到每张 1 MiB 以内。可选本机转发可处理摘要请求。",
   "magpie": {
     "hooks": "./image-limit.hooks.mjs",
-    "options": { "gatewayTimeoutMs": 12000 }
+    "middleware": "./image-limit.middleware.js",
+    "page": {
+      "file": "page/index.html",
+      "title": "Codex Image Compression",
+      "titles": { "zh": "Codex 图片压缩", "zh-TW": "Codex 圖片壓縮" }
+    },
+    "permissions": ["providers:list"],
+    "options": {
+      "enabled": true,
+      "limitKiB": 1024,
+      "strategy": "resolution",
+      "scope": "all",
+      "providers": [],
+      "gatewayTimeoutMs": 12000
+    }
   }
 }

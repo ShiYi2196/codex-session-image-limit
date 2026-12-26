@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
+import { imageFields } from './image-parts.js';
 
 export const byteLimit = 1024 * 1024;
 
 const maxSourceBytes = 32 * byteLimit;
 const maxPixels = 32 * 1024 * 1024;
 const dataHeader = /^data:image\/([a-z0-9.+-]+);base64,/i;
-const toolOutputs = new Set(['function_call_output', 'custom_tool_call_output', 'computer_call_output']);
 const recent = new Map();
 
 function remember(key, result) {
@@ -42,7 +42,15 @@ function rasterInfo(bytes, format) {
   }
 }
 
-async function fitImage(bytes, signal) {
+export function imageOptions(options = {}) {
+  const size = options.limitKiB;
+  return {
+    limit: Number.isInteger(size) && size >= 64 && size <= 32768 ? size * 1024 : byteLimit,
+    strategy: options.strategy === 'quality' ? 'quality' : 'resolution',
+  };
+}
+
+async function fitImage(bytes, signal, limit, strategy) {
   const makeImage = () => new Bun.Image(bytes, { maxPixels, autoOrient: true });
   const { width, height, format } = await makeImage().metadata();
   if (!width || !height || width * height > maxPixels) return;
@@ -50,46 +58,35 @@ async function fitImage(bytes, signal) {
   if (!info || signal?.aborted) return;
   const replacement = (encoded, mime) => ({ url: `data:${mime};base64,${encoded.toString('base64')}`, saved: bytes.length - encoded.length });
   const lossless = await makeImage().webp({ lossless: true }).buffer();
-  if (lossless.length <= byteLimit) return replacement(lossless, 'image/webp');
+  if (lossless.length <= limit) return replacement(lossless, 'image/webp');
   const mime = info.alpha ? 'image/webp' : 'image/jpeg';
   const originalEdge = Math.max(width, height);
   let edge = originalEdge;
-  const fullSizeQualities = [96, 90, 84];
-  for (const [attempt, quality] of [...fullSizeQualities, 90, 86, 82].entries()) {
+  // Quality mode prefers reducing the dimensions over adding artifacts.
+  const fullSizeQualities = strategy === 'quality' ? [96] : [96, 90, 84, 76];
+  const smaller = strategy === 'quality' ? [95, 94, 93, 92] : [90, 86, 82, 78];
+  for (const [attempt, quality] of [...fullSizeQualities, ...smaller].entries()) {
     if (signal?.aborted) return;
     const pipeline = makeImage();
     if (edge < originalEdge) pipeline.resize(edge, edge, { fit: 'inside', withoutEnlargement: true });
     const encoded = await (info.alpha ? pipeline.webp({ quality }) : pipeline.jpeg({ quality })).buffer();
-    if (encoded.length <= byteLimit) return replacement(encoded, mime);
+    if (encoded.length <= limit) return replacement(encoded, mime);
     if (attempt >= fullSizeQualities.length - 1) {
-      edge = Math.max(1, Math.floor(edge * Math.min(0.85, 0.9 * Math.sqrt(byteLimit / encoded.length))));
+      edge = Math.max(1, Math.floor(edge * Math.min(0.85, 0.9 * Math.sqrt(limit / encoded.length))));
     }
   }
 }
 
-function* imageFields(body) {
-  for (const item of body.input ?? body.messages ?? []) {
-    if (!item || typeof item !== 'object') continue;
-    let parts;
-    if (item.type === 'message' || (!item.type && item.role)) parts = item.content;
-    else if (toolOutputs.has(item.type)) parts = item.output;
-    else continue;
-    for (const part of Array.isArray(parts) ? parts : [parts]) {
-      if (!['input_image', 'computer_screenshot', 'image_url'].includes(part?.type)) continue;
-      if (typeof part.image_url === 'string') yield [part, 'image_url'];
-      else if (typeof part.image_url?.url === 'string') yield [part.image_url, 'url'];
-    }
-  }
-}
 
 export class ImageLimitError extends Error {
-  constructor() {
-    super('An inline image could not be encoded within the 1 MiB limit. Use a static PNG, JPEG or WebP below 32 MiB and 32 megapixels.');
+  constructor(limit) {
+    super('An inline image could not be fitted to ' + limit / 1024 + ' KiB. Use a static PNG, JPEG or WebP up to 32 MiB and 33,554,432 pixels.');
     this.name = 'ImageLimitError';
   }
 }
 
-export async function fitRequestImages(body, { signal, useCache = false, strict = false } = {}) {
+export async function fitRequestImages(body, { signal, useCache = false, strict = false, options, prepared } = {}) {
+  const { limit, strategy } = imageOptions(options);
   if (!Array.isArray(body?.input ?? body?.messages)) return { changed: 0, saved: 0, skipped: 0 };
   const results = new Map();
   let saved = 0;
@@ -98,11 +95,12 @@ export async function fitRequestImages(body, { signal, useCache = false, strict 
   for (const [part, field] of imageFields(body)) {
     signal?.throwIfAborted();
     const url = part[field];
+    if (prepared) prepared.push(null);
     const header = dataHeader.exec(url);
     if (!header) continue;
     const padding = url.endsWith('==') ? 2 : Number(url.endsWith('='));
     const length = Math.floor((url.length - header[0].length) * 3 / 4) - padding;
-    if (length <= byteLimit) continue;
+    if (length <= limit) continue;
     let result = results.get(url);
     if (result === undefined) {
       result = null;
@@ -112,8 +110,8 @@ export async function fitRequestImages(body, { signal, useCache = false, strict 
           try {
             const bytes = Buffer.from(encoded, 'base64');
             if (bytes.length === length) {
-              const key = useCache && createHash('sha256').update(bytes).digest('hex');
-              result = (key && recent.get(key)?.result) || await fitImage(bytes, signal) || null;
+              const key = useCache && [limit, strategy, createHash('sha256').update(bytes).digest('hex')].join(':');
+              result = (key && recent.get(key)?.result) || await fitImage(bytes, signal, limit, strategy) || null;
               if (result && key && !signal?.aborted) remember(key, result);
             }
           } catch {}
@@ -123,11 +121,12 @@ export async function fitRequestImages(body, { signal, useCache = false, strict 
     }
     signal?.throwIfAborted();
     if (result) {
-      part[field] = result.url;
+      if (prepared) prepared[prepared.length - 1] = result.url;
+      else part[field] = result.url;
       saved += result.saved;
       changed++;
     } else {
-      if (strict) throw new ImageLimitError();
+      if (strict) throw new ImageLimitError(limit);
       skipped++;
     }
   }
