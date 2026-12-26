@@ -1,0 +1,12 @@
+{
+  "name": "codex-session-image-limit",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "description": "将 Codex 请求中的超大内嵌图片压到每张 1 MiB 以内。可选本机转发可处理摘要请求。",
+  "magpie": {
+    "hooks": "./image-limit.hooks.mjs",
+    "options": { "gatewayTimeoutMs": 12000 }
+  }
+}
