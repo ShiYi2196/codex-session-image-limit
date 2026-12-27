@@ -15,7 +15,7 @@ const messages = {
   conflict: '该地址已经过本机转发，或不在适用范围内。',
   busy: '本机端口被占用，请释放端口后重试或恢复直连。',
   changed: '接口地址已有变化，请核对中转站后重试。',
-  legacy: '找不到旧版转发对应的中转站，请检查原地址。',
+  migration: '部分接口未能恢复直连，请核对中转站地址后重新保存。',
   failed: '未能确认中转站地址，请重新读取后重试。',
 };
 function info(message, error = false) {
@@ -29,8 +29,6 @@ function lock(value) {
   $('save').disabled = busy || !loaded;
 }
 function routes() { return saved.summaryStatus?.routes ?? []; }
-function usingLegacy() { return saved.transport?.enabled === true; }
-function activeCount() { return routes().length + Number(usingLegacy()); }
 function scoped() { return $('scope').value === 'selected'; }
 function included(id) { return !scoped() || selected.has(id); }
 function relayOn() { return $('enabled').checked && $('summaries').checked; }
@@ -88,10 +86,10 @@ function update() {
   $('count').textContent = scoped() ? '已选择 ' + selected.size + ' 个中转站' : '包括以后添加的中转站。';
   $('summaries').disabled = !$('enabled').checked;
   $('relayPanel').hidden = !relayOn();
-  $('existing').hidden = !usingLegacy();
-  $('active').hidden = !activeCount();
-  $('restoreNote').hidden = !activeCount() || (relayOn() && (!usingLegacy() || $('keepLegacy').checked) && routes().every(r => targets.has(r.id) && included(r.id)));
-  $('activeCount').textContent = '已登记 ' + activeCount() + ' 个本机转发地址';
+  const active = routes();
+  $('active').hidden = !active.length;
+  $('restoreNote').hidden = !active.length || (relayOn() && active.every(r => targets.has(r.id) && included(r.id)));
+  $('activeCount').textContent = '已登记 ' + active.length + ' 个本机转发地址';
 }
 function fill(options) {
   saved = options ?? {};
@@ -103,11 +101,9 @@ function fill(options) {
   $('scope').value = saved.scope === 'selected' ? 'selected' : 'all';
   selected = new Set(saved.providers ?? []);
   targets = new Set(saved.summaryRequest?.providers ?? routes().map(r => r.id));
-  $('keepLegacy').checked = usingLegacy() && !saved.summaryRequest?.releaseLegacy;
-  $('summaries').checked = targets.size > 0 || $('keepLegacy').checked;
+  $('summaries').checked = targets.size > 0;
   $('timeout').value = (saved.gatewayTimeoutMs ?? 12000) / 1000;
   const ports = routes().map(r => displayName(r.id) + ' · ' + r.port);
-  if (usingLegacy()) ports.push('旧版转发 · ' + (saved.transport.port ?? 3426));
   $('ports').textContent = ports.length ? '本机端口（自动管理）　' + ports.join('，') : '';
   const errors = saved.summaryStatus?.errors ?? [];
   $('errors').textContent = errors.map(e => displayName(e.id) + '　' + (messages[e.code] ?? messages.failed)).join('\n');
@@ -122,17 +118,16 @@ function fill(options) {
 function build() {
   if (scoped() && !selected.size && $('enabled').checked) throw Error('请至少勾选一个适用中转站。');
   const providers = relayOn() ? [...targets].filter(included) : [];
-  const keepLegacy = relayOn() && usingLegacy() && $('keepLegacy').checked;
-  if (relayOn() && !keepLegacy && !providers.length) throw Error('请勾选要处理摘要的中转站。');
+  if (relayOn() && !providers.length) throw Error('请勾选要处理摘要的中转站。');
   const next = {
     ...saved, enabled: $('enabled').checked, strategy: $('strategy').value,
     limitKiB: Number(size === 'custom' ? $('custom').value : size),
     gatewayTimeoutMs: Math.round(Number($('timeout').value) * 1000),
     scope: $('scope').value, providers: [...selected],
   };
-  if (providers.length || routes().length || saved.summaryRequest || (usingLegacy() && (!keepLegacy || scoped()))) {
+  if (providers.length || routes().length || saved.summaryRequest || saved.transport) {
     const id = [...crypto.getRandomValues(new Uint32Array(4))].join('-');
-    next.summaryRequest = { id, providers, releaseLegacy: usingLegacy() && !keepLegacy };
+    next.summaryRequest = { id, providers };
   } else delete next.summaryStatus;
   return next;
 }

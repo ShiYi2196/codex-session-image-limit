@@ -1,7 +1,7 @@
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { fitRequestImages, ImageLimitError } from './images.mjs';
 
-export const version = '1.3.0';
+export const version = '1.3.1';
 const modelPaths = new Set(['/v1/responses', '/v1/responses/compact', '/v1/chat/completions']);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const maxBodyBytes = 512 * 1024 * 1024;
@@ -30,9 +30,9 @@ function failure(status, code, message) {
   return Response.json({ error: { type: 'invalid_request_error', code, message } }, { status });
 }
 
-export function startTransport({ port = 3426, upstream, options = {}, providerId } = {}) {
+export function startTransport({ port = 0, upstream, options = {}, providerId } = {}) {
   if (typeof upstream !== 'string' || !upstream.trim()) {
-    throw new Error('Set transport.upstream to your own provider origin before enabling the transport.');
+    throw new Error('An upstream provider origin is required.');
   }
   const target = new URL(upstream);
   if (target.hostname === '127.0.0.1' && Number(target.port || (target.protocol === 'https:' ? 443 : 80)) === port) {

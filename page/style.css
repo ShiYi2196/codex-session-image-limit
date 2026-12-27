@@ -34,7 +34,7 @@ button:hover:enabled, .list label:hover { background:var(--soft); }
 .sizes { display:grid; grid-template-columns:repeat(5,1fr); gap:8px; margin:12px 0 9px; }
 .sizes button { padding-inline:4px; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .sizes [aria-pressed=true] { color:var(--accent); background:var(--soft); border-color:var(--accent); font-weight:650; }
-#customWrap, #existing { display:flex; gap:9px; align-items:center; margin:14px 0; }
+#customWrap { display:flex; gap:9px; align-items:center; margin:14px 0; }
 .switch { display:inline-flex; position:relative; }
 .switch input { position:absolute; inset:0; opacity:0; width:100%; height:100%; cursor:pointer; }
 .switch span { width:42px; height:24px; border-radius:30px; background:#818b95; padding:3px; pointer-events:none; }

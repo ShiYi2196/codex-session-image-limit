@@ -1,11 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { startTransport } from './transport.mjs';
 
 const run = promisify(execFile);
-const plugin = 'codex-session-image-limit';
 const providerId = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,150}$/;
 const local = port => 'http://127.0.0.1:' + port + '/v1';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -32,7 +31,6 @@ async function endpoints(id) {
     if (!field) break;
     result[field[1]] = field[2];
   }
-  if (!Object.keys(result).length) throw Error('unsupported');
   return result;
 }
 
@@ -87,26 +85,34 @@ async function restore(route) {
   await change(route.id, restore);
 }
 
-async function legacyIds(port) {
-  const ids = [];
-  for (const line of (await cli('providers')).split(/\r?\n/)) {
-    const fields = line.trim().split(/\s+/);
-    const at = fields.indexOf('127.0.0.1:' + port);
-    if (at > 0 && providerId.test(fields[at - 1])) ids.push(fields[at - 1]);
-  }
-  return ids;
-}
-
-async function restoreLegacy(transport) {
+// v1.2 saved a single upstream without a provider ID. The provider list
+// shows just one host, so a changed Chat URL can hide a local Responses URL.
+async function retireFixedPort(transport, routes) {
+  if (!transport?.enabled) return;
   const port = transport.port ?? 3426;
-  const base = new URL('/v1', transport.upstream).href;
-  const ids = await legacyIds(port);
-  if (!ids.length) throw Error('legacy');
-  for (const id of ids) await restore({ id, port, original: { chat: base, responses: base } });
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('migration');
+  if (routes.some(route => route.port === port)) return;
+  const base = transport.upstream.replace(/\/$/, '') + '/v1';
+  originOf(base);
+  if (base === local(port)) throw Error('migration');
+  const original = { chat: base, responses: base };
+  const providers = await cli('providers');
+  const ids = Array.from(providers.matchAll(/\s+custom\s+(\S+)\s+/g), match => match[1]);
+  // Magpie can merge identical providers on save. Find the affected IDs
+  // before any writes and recheck their individual URLs just before restoring.
+  const affected = [];
+  for (let i = 0; i < ids.length; i += 4) {
+    const batch = ids.slice(i, i + 4);
+    const addresses = await Promise.all(batch.map(endpoints));
+    for (const [index, current] of addresses.entries()) {
+      if (Object.values(current).includes(local(port))) affected.push(batch[index]);
+    }
+  }
+  for (const id of affected) await restore({ id, port, original });
 }
 
 function errorCode(error) {
-  if (['unsupported', 'changed', 'legacy', 'conflict'].includes(error.message)) return error.message;
+  if (['unsupported', 'changed', 'conflict'].includes(error.message)) return error.message;
   return error.code === 'EADDRINUSE' ? 'busy' : 'failed';
 }
 
@@ -116,38 +122,50 @@ export async function runRelays(file, options) {
   const routes = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
   const servers = new Map();
   const errors = [];
-  const legacy = options.transport?.enabled === true;
   const request = options.summaryRequest;
-  if (legacy) {
-    try {
-      const old = { ...options.transport, port: options.transport.port ?? 3426, id: options.legacyProvider };
-      if (!Number.isInteger(old.port) || old.port < 1 || old.port > 65535) throw Error('legacy');
-      servers.set('legacy', await resume(old, options));
-    } catch (error) { errors.push({ id: '旧版转发', code: errorCode(error) }); }
-  }
   for (const route of routes) {
     try { servers.set(route.id, await resume(route, options)); }
     catch (error) { errors.push({ id: route.id, code: errorCode(error) }); }
   }
-  if (!request?.id || !Array.isArray(request.providers)) {
+  // Publishing an error reloads the plugin. Wait for a settings save to retry.
+  const retryNeeded = options.summaryStatus?.errors?.some(e => e.code === 'migration');
+  if (!request && (!options.transport || retryNeeded)) {
     if (errors.length) console.error('codex-session-image-limit: check local relay ports in the settings page');
     return;
   }
+  if (request && (!request.id || !Array.isArray(request.providers))) return;
+  // A local install and a disabled GitHub copy can share the same short name.
+  const { loaded, plugins } = JSON.parse(await cli('plugin', 'list', '--json'));
+  const plugin = loaded.find(p => p.files?.includes(import.meta.path))?.spec ?? 'codex-session-image-limit';
   const readOptions = async () => JSON.parse(await cli('plugin', 'options', plugin));
-  if ((await readOptions()).summaryRequest?.id !== request.id) return;
+  const isCurrent = current => current.summaryRequest?.id === request?.id &&
+    isDeepStrictEqual(current.transport, options.transport);
+  const installed = plugins.find(p => p.spec === plugin && !p.off);
+  if (!isCurrent(installed?.options ?? await readOptions())) return;
+  try {
+    await retireFixedPort(options.transport, routes);
+  } catch {
+    errors.push({ id: '恢复直连', code: 'migration' });
+  }
+  const migrationFailed = errors.some(e => e.code === 'migration');
+  if (!migrationFailed && request) await applyTargets(file, options, routes, servers, errors);
+  const latest = await readOptions();
+  if (!isCurrent(latest)) return;
+  delete latest.summaryRequest;
+  if (!migrationFailed) {
+    delete latest.transport;
+    delete latest.legacyProvider;
+  }
+  latest.summaryStatus = { id: request?.id, routes: routes.map(({ id, port }) => ({ id, port })), errors };
+  void cli('plugin', 'options', plugin, JSON.stringify(latest)).catch(() => {
+    console.error('codex-session-image-limit: could not publish the local relay status');
+  });
+}
+
+async function applyTargets(file, options, routes, servers, errors) {
+  const request = options.summaryRequest;
   const targets = new Set(request.providers.filter(id => typeof id === 'string' && providerId.test(id)));
   if (options.enabled === false) targets.clear();
-  let legacyRestored = false;
-  let legacyProvider = options.legacyProvider;
-  if (legacy && request.releaseLegacy) {
-    try {
-      await restoreLegacy(options.transport);
-      legacyRestored = true;
-    } catch { errors.push({ id: '旧版转发', code: 'legacy' }); }
-  } else if (legacy && options.scope === 'selected') {
-    const ids = await legacyIds(options.transport.port ?? 3426);
-    if (ids.length === 1) legacyProvider = ids[0];
-  }
   for (const route of [...routes]) {
     if (targets.has(route.id)) continue;
     try {
@@ -167,7 +185,7 @@ export async function runRelays(file, options) {
         if (origins.size !== 1) throw Error('unsupported');
         const [upstream] = origins;
         const taken = [...servers.values()].some(server => server.url.origin === upstream);
-        if (taken || Object.values(current).includes(local(options.transport?.port ?? 3426)) && legacy) throw Error('conflict');
+        if (taken) throw Error('conflict');
         route = { id, original: current, upstream, port: 0 };
         const server = open(route, options);
         route.port = server.port;
@@ -185,15 +203,4 @@ export async function runRelays(file, options) {
       await change(id, update);
     } catch (error) { errors.push({ id, code: errorCode(error) }); }
   }
-  const latest = await readOptions();
-  if (latest.summaryRequest?.id !== request.id) return;
-  delete latest.summaryRequest;
-  if (legacyRestored) {
-    delete latest.transport;
-    delete latest.legacyProvider;
-  } else if (legacyProvider) latest.legacyProvider = legacyProvider;
-  latest.summaryStatus = { id: request.id, routes: routes.map(({ id, port }) => ({ id, port })), errors };
-  void cli('plugin', 'options', plugin, JSON.stringify(latest)).catch(() => {
-    console.error('codex-session-image-limit: could not publish the local relay status');
-  });
 }
