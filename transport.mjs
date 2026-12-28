@@ -1,7 +1,7 @@
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { fitRequestImages, ImageLimitError } from './images.mjs';
 
-export const version = '1.3.1';
+export const version = '1.3.2';
 const modelPaths = new Set(['/v1/responses', '/v1/responses/compact', '/v1/chat/completions']);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const maxBodyBytes = 512 * 1024 * 1024;

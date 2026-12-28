@@ -9,7 +9,8 @@ let size = '1024';
 let dirty = false;
 let busy = false;
 let loaded = false;
-let providersLoaded = false;
+let providersLoaded;
+let loadingProviders = false;
 const messages = {
   unsupported: '只支持使用同一个 /v1 地址的自定义 Responses 或 Chat 中转站。',
   conflict: '该地址已经过本机转发，或不在适用范围内。',
@@ -65,11 +66,15 @@ function drawList(relay) {
     });
     row.append(box, document.createTextNode(label));
     const note = document.createElement('small');
-    note.textContent = names.has(id) ? (label === id ? '' : id) : '未在列表中找到';
+    if (names.has(id)) note.textContent = label === id ? '' : id;
+    else if (providersLoaded) note.textContent = '未在列表中找到';
     row.append(note);
     items.append(row);
   }
-  if (!items.childNodes.length) items.append(providersLoaded ? '暂无匹配的中转站' : '读取中转站失败，请重新读取。');
+  if (!items.childNodes.length) {
+    if (providersLoaded === undefined) items.append('正在读取中转站…');
+    else items.append(providersLoaded ? '暂无匹配的中转站' : '读取中转站失败，请重新读取。');
+  }
   list.replaceChildren(items);
 }
 function update() {
@@ -91,6 +96,13 @@ function update() {
   $('restoreNote').hidden = !active.length || (relayOn() && active.every(r => targets.has(r.id) && included(r.id)));
   $('activeCount').textContent = '已登记 ' + active.length + ' 个本机转发地址';
 }
+function drawStatus() {
+  const ports = routes().map(r => displayName(r.id) + ' · ' + r.port);
+  $('ports').textContent = ports.length ? '本机端口（自动管理）　' + ports.join('，') : '';
+  const errors = saved.summaryStatus?.errors ?? [];
+  $('errors').textContent = errors.map(e => displayName(e.id) + '　' + (messages[e.code] ?? messages.failed)).join('\n');
+  $('errors').hidden = !errors.length;
+}
 function fill(options) {
   saved = options ?? {};
   const limit = saved.limitKiB ?? 1024;
@@ -103,11 +115,7 @@ function fill(options) {
   targets = new Set(saved.summaryRequest?.providers ?? routes().map(r => r.id));
   $('summaries').checked = targets.size > 0;
   $('timeout').value = (saved.gatewayTimeoutMs ?? 12000) / 1000;
-  const ports = routes().map(r => displayName(r.id) + ' · ' + r.port);
-  $('ports').textContent = ports.length ? '本机端口（自动管理）　' + ports.join('，') : '';
-  const errors = saved.summaryStatus?.errors ?? [];
-  $('errors').textContent = errors.map(e => displayName(e.id) + '　' + (messages[e.code] ?? messages.failed)).join('\n');
-  $('errors').hidden = !errors.length;
+  drawStatus();
   for (const field of document.querySelectorAll('input[type=search]')) field.value = '';
   drawList(false);
   drawList(true);
@@ -125,10 +133,12 @@ function build() {
     gatewayTimeoutMs: Math.round(Number($('timeout').value) * 1000),
     scope: $('scope').value, providers: [...selected],
   };
-  if (providers.length || routes().length || saved.summaryRequest || saved.transport) {
+  const active = routes().map(route => route.id);
+  const targetsChanged = active.length !== providers.length || active.some(id => !providers.includes(id));
+  if (targetsChanged || saved.summaryRequest || saved.transport || saved.summaryStatus?.errors?.length) {
     const id = [...crypto.getRandomValues(new Uint32Array(4))].join('-');
     next.summaryRequest = { id, providers };
-  } else delete next.summaryStatus;
+  }
   return next;
 }
 async function readOptions() { return (await magpie.options.get()) ?? {}; }
@@ -140,55 +150,99 @@ async function writeOptions(options) {
     return magpie.options.set(options);
   }
 }
-async function waitForRelay(request) {
-  info('正在配置本机转发，请稍候…');
-  for (let i = 0; i < 45; i++) {
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    const current = await readOptions();
-    if (current.summaryRequest?.id === request.id) continue;
-    if (current.summaryStatus?.id !== request.id) throw Error('设置已在其他窗口更新，请重新读取。');
-    fill(current);
-    const failed = current.summaryStatus.errors?.length > 0;
-    info(failed ? '部分中转站未完成，请查看提示。' : '设置已保存，转发配置已更新。', failed);
+async function loadProviders() {
+  if (loadingProviders) return;
+  loadingProviders = true;
+  try {
+    const providers = await magpie.read('providers:list');
+    providersLoaded = Array.isArray(providers);
+    names.clear();
+    if (providersLoaded) for (const p of providers) if (p.id) names.set(p.id, p.name || p.id);
+  } catch { providersLoaded = false; }
+  finally { loadingProviders = false; }
+  drawList(false);
+  drawList(true);
+  drawStatus();
+  if (!providersLoaded && !dirty && !saved.summaryRequest) info('未能读取中转站列表。', true);
+}
+function relayFinished(current, pending) {
+  if (!pending.summaryRequest || current.summaryRequest || current.summaryStatus?.id !== pending.summaryRequest.id) return false;
+  // The gateway only replaces the request with its result and retires old relay fields.
+  const expected = { ...pending, summaryStatus: current.summaryStatus };
+  delete expected.summaryRequest;
+  if (!current.transport) {
+    delete expected.transport;
+    delete expected.legacyProvider;
+  }
+  return same(current, expected);
+}
+function showResult(current) {
+  if (dirty) {
+    saved = current;
+    drawStatus();
+    update();
+  } else fill(current);
+  const failed = current.summaryStatus.errors?.length > 0;
+  const status = failed ? '部分中转站未完成，请查看提示。' : '转发配置已更新。';
+  info(status + (dirty ? '当前修改尚未保存。' : ''), failed);
+}
+async function watchRelay(pending) {
+  info('正在后台配置本机转发，可继续编辑。');
+  let delay = 1000;
+  while (saved === pending && loaded) {
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (saved !== pending || !loaded) return;
+    if (busy) continue;
+    let current;
+    try { current = await readOptions(); }
+    catch {
+      if (saved === pending && !busy) info('暂时无法读取转发状态，请点击「重新读取」。', true);
+      return;
+    }
+    if (busy) continue;
+    if (saved !== pending) return;
+    if (same(current, pending)) {
+      delay = Math.min(delay + 500, 5000);
+      continue;
+    }
+    if (relayFinished(current, pending)) showResult(current);
+    else info('设置已在其他窗口更新，请重新读取。', true);
     return;
   }
-  info('设置已提交，尚未确认转发结果。请重新打开插件页并查看状态。', true);
 }
 async function reload() {
   if (busy) return;
   lock(true);
   try {
     await magpie.ready;
-    const [options, providers] = await Promise.allSettled([readOptions(), magpie.read('providers:list')]);
-    if (options.status !== 'fulfilled') throw Error();
-    providersLoaded = providers.status === 'fulfilled' && Array.isArray(providers.value);
-    names.clear();
-    if (providersLoaded) for (const p of providers.value) if (p.id) names.set(p.id, p.name || p.id);
-    fill(options.value);
-    info(providersLoaded ? '' : '未能读取中转站列表。', !providersLoaded);
-    if (saved.summaryRequest) await waitForRelay(saved.summaryRequest);
+    fill(await readOptions());
+    info('');
+    if (saved.summaryRequest) void watchRelay(saved);
+    void loadProviders();
   } catch { loaded = false; info('无法读取插件设置，请在 Magpie 中重新打开。', true); }
   finally { lock(false); }
 }
 async function save(event) {
   event.preventDefault();
   if (busy || !loaded) return;
-  let next;
-  try { next = build(); } catch (error) { info(error.message, true); return; }
   lock(true);
   try {
-    if (!same(await readOptions(), saved)) return info('设置已在其他窗口更新，请重新读取后再保存。', true);
+    const before = await readOptions();
+    if (relayFinished(before, saved)) showResult(before);
+    if (!same(before, saved)) return info('设置已在其他窗口更新，请重新读取后再保存。', true);
+    let next;
+    try { next = build(); } catch (error) { info(error.message, true); return; }
     info('正在保存…');
     await writeOptions(next);
     const current = await readOptions();
-    if (next.summaryRequest) {
-      fill(current);
-      await waitForRelay(next.summaryRequest);
-    } else {
-      if (!same(current, next)) return info('读取结果与保存内容不一致，请重新读取。', true);
-      fill(current);
-      info('设置已保存。');
+    if (relayFinished(current, next)) {
+      dirty = false;
+      return showResult(current);
     }
+    if (!same(current, next)) return info('读取结果与保存内容不一致，请重新读取。', true);
+    fill(current);
+    if (current.summaryRequest) void watchRelay(current);
+    else info('设置已保存。');
   } catch { info('保存结果未确认，请重新读取。', true); }
   finally { lock(false); }
 }
