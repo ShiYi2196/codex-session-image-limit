@@ -14,7 +14,10 @@ let loadingProviders = false;
 const messages = {
   unsupported: '只支持使用同一个 /v1 地址的自定义 Responses 或 Chat 中转站。',
   conflict: '该地址已经过本机转发，或不在适用范围内。',
-  busy: '本机端口被占用，请释放端口后重试或恢复直连。',
+  busy: '未能取得可用的本机端口，请稍后保存设置重试。',
+  unhealthy: '本机转发未通过健康检查，请稍后重新读取。',
+  direct: '转发切换失败，已恢复直连。请保存设置重试。',
+  recovery: '未能确认接口已恢复，已保留原地址。请核对中转站并重新保存。',
   changed: '接口地址已有变化，请核对中转站后重试。',
   migration: '部分接口未能恢复直连，请核对中转站地址后重新保存。',
   failed: '未能确认中转站地址，请重新读取后重试。',
@@ -30,6 +33,15 @@ function lock(value) {
   $('save').disabled = busy || !loaded;
 }
 function routes() { return saved.summaryStatus?.routes ?? []; }
+function selectedTargets(options) {
+  if (options.summaryRequest) return options.summaryRequest.providers;
+  if (Array.isArray(options.summaryStatus?.requested)) return options.summaryStatus.requested;
+  const ids = (options.summaryStatus?.routes ?? []).map(route => route.id);
+  for (const error of options.summaryStatus?.errors ?? []) {
+    if (['busy', 'direct', 'unhealthy'].includes(error.code)) ids.push(error.id);
+  }
+  return [...new Set(ids)];
+}
 function scoped() { return $('scope').value === 'selected'; }
 function included(id) { return !scoped() || selected.has(id); }
 function relayOn() { return $('enabled').checked && $('summaries').checked; }
@@ -97,10 +109,20 @@ function update() {
   $('activeCount').textContent = '已登记 ' + active.length + ' 个本机转发地址';
 }
 function drawStatus() {
-  const ports = routes().map(r => displayName(r.id) + ' · ' + r.port);
-  $('ports').textContent = ports.length ? '本机端口（自动管理）　' + ports.join('，') : '';
   const errors = saved.summaryStatus?.errors ?? [];
-  $('errors').textContent = errors.map(e => displayName(e.id) + '　' + (messages[e.code] ?? messages.failed)).join('\n');
+  const ports = routes().map(route => {
+    const moved = route.movedFrom && !errors.some(e => e.id === route.id);
+    const label = moved ? '端口 ' + route.movedFrom + ' 被占用，已自动切换至 ' : '本机端口 ';
+    return displayName(route.id) + '　' + label + route.port;
+  });
+  $('ports').textContent = ports.join('\n');
+  $('errors').textContent = errors.map(e => {
+    const port = e.port ? ' · ' + e.port : '';
+    const requested = saved.summaryStatus.requested;
+    const restoring = e.code === 'recovery' && Array.isArray(requested) && !requested.includes(e.id);
+    const reason = restoring ? '恢复直连未完成，将自动重试。也可再次保存设置重试。' : messages[e.code] ?? messages.failed;
+    return displayName(e.id) + port + '　' + reason;
+  }).join('\n');
   $('errors').hidden = !errors.length;
 }
 function fill(options) {
@@ -112,7 +134,7 @@ function fill(options) {
   $('strategy').value = saved.strategy === 'quality' ? 'quality' : 'resolution';
   $('scope').value = saved.scope === 'selected' ? 'selected' : 'all';
   selected = new Set(saved.providers ?? []);
-  targets = new Set(saved.summaryRequest?.providers ?? routes().map(r => r.id));
+  targets = new Set(selectedTargets(saved));
   $('summaries').checked = targets.size > 0;
   $('timeout').value = (saved.gatewayTimeoutMs ?? 12000) / 1000;
   drawStatus();
@@ -142,6 +164,19 @@ function build() {
   return next;
 }
 async function readOptions() { return (await magpie.options.get()) ?? {}; }
+// Merge only status updates, preserving edits and the concurrency guard.
+async function refreshStatus() {
+  if (document.hidden || busy) return;
+  if (!loaded) return reload();
+  if (saved.summaryRequest || (!saved.summaryStatus && !saved.transport)) return;
+  const snapshot = saved;
+  let current;
+  try { current = await readOptions(); } catch { return; }
+  if (busy || snapshot !== saved || same(current.summaryStatus, saved.summaryStatus)) return;
+  if (!same(current, { ...saved, summaryStatus: current.summaryStatus })) return;
+  if (dirty && !same(selectedTargets(saved), selectedTargets(current))) return;
+  showResult(current);
+}
 async function writeOptions(options) {
   try { return await magpie.options.set(options); }
   catch (error) {
@@ -182,26 +217,29 @@ function showResult(current) {
     drawStatus();
     update();
   } else fill(current);
-  const failed = current.summaryStatus.errors?.length > 0;
+  const failed = current.summaryStatus?.errors?.length > 0;
   const status = failed ? '部分中转站未完成，请查看提示。' : '转发配置已更新。';
   info(status + (dirty ? '当前修改尚未保存。' : ''), failed);
 }
 async function watchRelay(pending) {
-  info('正在后台配置本机转发，可继续编辑。');
+  const waiting = '正在后台配置本机转发，可继续编辑。';
+  info(waiting);
   let delay = 1000;
   while (saved === pending && loaded) {
     await new Promise(resolve => setTimeout(resolve, delay));
     if (saved !== pending || !loaded) return;
-    if (busy) continue;
+    if (busy || document.hidden) continue;
     let current;
     try { current = await readOptions(); }
     catch {
-      if (saved === pending && !busy) info('暂时无法读取转发状态，请点击「重新读取」。', true);
-      return;
+      if (saved === pending && !busy && !dirty) info('暂时无法读取转发状态，正在自动重试。', true);
+      delay = Math.min(delay * 2, 5000);
+      continue;
     }
     if (busy) continue;
     if (saved !== pending) return;
     if (same(current, pending)) {
+      if (!dirty) info(waiting);
       delay = Math.min(delay + 500, 5000);
       continue;
     }
@@ -219,7 +257,7 @@ async function reload() {
     info('');
     if (saved.summaryRequest) void watchRelay(saved);
     void loadProviders();
-  } catch { loaded = false; info('无法读取插件设置，请在 Magpie 中重新打开。', true); }
+  } catch { loaded = false; info('暂时无法读取插件设置，正在自动重试。', true); }
   finally { lock(false); }
 }
 async function save(event) {
@@ -232,17 +270,23 @@ async function save(event) {
     if (!same(before, saved)) return info('设置已在其他窗口更新，请重新读取后再保存。', true);
     let next;
     try { next = build(); } catch (error) { info(error.message, true); return; }
+    if (same(before, next)) {
+      dirty = false;
+      return info('设置已保存。');
+    }
     info('正在保存…');
     await writeOptions(next);
-    const current = await readOptions();
-    if (relayFinished(current, next)) {
-      dirty = false;
-      return showResult(current);
+    // The gateway may reload between the write and the first read. Start
+    // tracking the submitted request immediately, even across bridge errors.
+    if (next.summaryRequest) {
+      fill(next);
+      void watchRelay(next);
+      return;
     }
+    const current = await readOptions();
     if (!same(current, next)) return info('读取结果与保存内容不一致，请重新读取。', true);
     fill(current);
-    if (current.summaryRequest) void watchRelay(current);
-    else info('设置已保存。');
+    info('设置已保存。');
   } catch { info('保存结果未确认，请重新读取。', true); }
   finally { lock(false); }
 }
@@ -275,6 +319,7 @@ $('settings').addEventListener('keydown', event => {
   }
 });
 if (window.magpie) {
+  setInterval(refreshStatus, 5000);
   magpie.onVisibility?.(visible => { if (visible && loaded && !dirty && !busy) void reload(); });
   void reload();
 } else info('请从 Magpie 的插件侧栏打开此页面。', true);

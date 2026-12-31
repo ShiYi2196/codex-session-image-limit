@@ -1,7 +1,7 @@
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib';
 import { fitRequestImages, ImageLimitError } from './images.mjs';
 
-export const version = '1.3.2';
+export const version = '1.3.5';
 const modelPaths = new Set(['/v1/responses', '/v1/responses/compact', '/v1/chat/completions']);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const maxBodyBytes = 512 * 1024 * 1024;
@@ -50,7 +50,8 @@ export function startTransport({ port = 0, upstream, options = {}, providerId } 
     async fetch(request) {
       const incoming = new URL(request.url);
       if (incoming.pathname === '/healthz' && request.method === 'GET') {
-        return Response.json({ service: 'codex-session-image-limit', version, pid: process.pid, upstream: target.origin, ...counters });
+        return Response.json({ service: 'codex-session-image-limit', version, pid: process.pid, providerId, upstream: target.origin, ...counters },
+          { headers: { 'cache-control': 'no-store' } });
       }
       if (!incoming.pathname.startsWith('/v1/') || !['GET', 'POST', 'DELETE'].includes(request.method)) {
         return failure(404, 'route_not_found', 'Unsupported API route.');

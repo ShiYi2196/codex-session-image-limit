@@ -48,6 +48,8 @@ button:hover:enabled, .list label:hover { background:var(--soft); }
 .list input { flex-shrink:0; } .list small { color:var(--muted); margin-left:auto; text-align:right; }
 .notice { padding:12px; border-radius:8px; background:var(--soft); color:var(--ink); }
 #active { padding:9px 0; } #restore { border:0; color:var(--accent); background:transparent; }
+#ports { white-space:pre-line; font-variant-numeric:tabular-nums; }
+#ports:empty { display:none; }
 #errors, #feedback.error { white-space:pre-line; color:light-dark(#ad371e,#ffac92); }
 summary { font-weight:600; padding:14px 0; }
 footer { padding:18px 0 0; gap:9px; }
