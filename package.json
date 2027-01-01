@@ -6,6 +6,11 @@
   "main": "./index.mjs",
   "description": "将 Codex 请求中的超大内嵌图片压到每张 1 MiB 以内。可选本机转发可处理摘要请求。",
   "magpie": {
+    "name": "Codex 图片压缩",
+    "summary": {
+      "zh": "自动将Codex图片压缩到指定大小，默认每张上限 1 MiB。支持聊天图片和工具截图，也可开启会话摘要图片压缩。",
+      "en": "Codex image compression for chat images and tool screenshots, with a default limit of 1 MiB per image. Optionally compress images in conversation summaries."
+    },
     "hooks": "./image-limit.hooks.mjs",
     "middleware": "./image-limit.middleware.js",
     "page": {
